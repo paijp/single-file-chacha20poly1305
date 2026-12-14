@@ -406,6 +406,22 @@ static	void	writeflashpage(const volatile UW *mem, UW v)
    not. Callers that want the first word read it from mem[0] themselves —
    returning it here would conflate "first word looks negative" with "page
    invalid" once a key with the high bit set lives there. */
+/*
+	Every read of a flash page goes through flashread(). The pages are
+	declared "const ... = {0}", so the compiler may assume they always hold
+	their initial value and fold a read such as flashpage0[0] to 0: xc32
+	v1.42 -O1 did exactly that, so the nonce counter restarted from 0 on
+	every boot. The empty asm makes the address opaque to the optimiser, so
+	the read is really done whatever the compiler version or optimisation
+	level. (Declaring the pages volatile instead would move them to RAM.)
+*/
+static	const	volatile	UW	*flashread(const UW *mem)
+{
+	__asm__ volatile ("" : "+r"(mem));
+	return mem;
+}
+
+
 static	W	checkflashpage(const volatile UW *mem)
 {
 	W	i;
@@ -419,7 +435,7 @@ static	W	checkflashpage(const volatile UW *mem)
 
 static	void	load_wifi_from_flash(void)
 {
-	const	volatile	UW	*mem = cfgpage_wifi;
+	const	volatile	UW	*mem = flashread(cfgpage_wifi);
 	W	i;
 
 	if (checkflashpage(mem) < 0) {
@@ -478,7 +494,7 @@ static	void	parse_stored_url(void)
 
 static	void	load_app_from_flash(void)
 {
-	const	volatile	UW	*mem = cfgpage_app;
+	const	volatile	UW	*mem = flashread(cfgpage_app);
 	W	i;
 
 	if (checkflashpage(mem) < 0) {
@@ -729,12 +745,12 @@ int	main(int ac, char **av)
 		}
 	}
 	{
-		if (checkflashpage(flashpage0) >= 0)
-			c20p1305nvcounter = flashpage0[0];
+		if (checkflashpage(flashread(flashpage0)) >= 0)
+			c20p1305nvcounter = flashread(flashpage0)[0];
 		lcdtp_sendloguw(c20p1305nvcounter);
 		lcdtp_sendlogs(":page0\n");
-		if (checkflashpage(flashpage1) >= 0)
-			c20p1305nvcounter = flashpage1[0];
+		if (checkflashpage(flashread(flashpage1)) >= 0)
+			c20p1305nvcounter = flashread(flashpage1)[0];
 		lcdtp_sendloguw(c20p1305nvcounter);
 		lcdtp_sendlogs(":page1\n");
 
@@ -899,7 +915,9 @@ int	main(int ac, char **av)
 			}
 			pos = 0;
 			upper = -1;
-			while (pos < (W)sizeof(recvbuf)) {
+			/* no "key0c20=" before CLOSED (not our server): reading on
+			   would wait forever */
+			while (c >= 0 && pos < (W)sizeof(recvbuf)) {
 				if ((c = ipd_getc()) < 0)
 					break;
 				if ((c >= '0')&&(c <= '9'))
