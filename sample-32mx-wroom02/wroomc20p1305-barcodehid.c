@@ -722,6 +722,18 @@ static	W	ipd_getc(void)
 #define	RECVBUF_SIZE	2048
 
 /*
+	Resend. A request that fails (no connection, no '>' prompt, or no reply
+	with the right nonce and MAC) is sent again, up to SEND_TRIES times,
+	with the SAME nonce and payload, so the bytes on the wire are identical.
+	The server treats a nonce equal to the last one as a resend and returns
+	its stored reply, so a retry is never processed twice, even when it
+	reaches another server behind DNS round robin.
+*/
+#define	SEND_TRIES	4
+#define	SEND_RETRY_MS	3000
+
+
+/*
 	One encrypted exchange with the server.
 
 	payload/len ride in the query. wantreply=0 sets the nonce[11] LSB flag:
@@ -744,6 +756,7 @@ static	W	send_request(const UB *payload, W len, W wantreply, UB *rbuf, W rbufmax
 	UB	sparam[5];
 	UB	*p;
 	W	l, l2, sl;
+	W	tries;
 
 	sparam[0] = 's';
 	sparam[1] = bin2hex[(RECVBUF_SIZE >> 12) & 0xf];
@@ -753,124 +766,144 @@ static	W	send_request(const UB *payload, W len, W wantreply, UB *rbuf, W rbufmax
 	sl = 5;
 
 	c20p1305vcounter += 2;
-	c20p1305nonce[4] = c20p1305nvcounter >> 24;
-	c20p1305nonce[5] = c20p1305nvcounter >> 16;
-	c20p1305nonce[6] = c20p1305nvcounter >> 8;
-	c20p1305nonce[7] = c20p1305nvcounter;
-	c20p1305nonce[8] = c20p1305vcounter >> 24;
-	c20p1305nonce[9] = c20p1305vcounter >> 16;
-	c20p1305nonce[10] = c20p1305vcounter >> 8;
-	c20p1305nonce[11] = c20p1305vcounter;
-	if (!wantreply)
-		c20p1305nonce[11] |= 1;
-
-	wroom4cmd(cipstart, "OK", -1);
-	dly_tsk(50);
-
-	l = 0;
-	while ((req[l]))
-		l++;
-	l2 = 0;
-	while ((req2[l2]))
-		l2++;
-	l = l + l2 + 24 + (sl + len) * 2 + 32;
-	p = buf;
-	while (*(p++) != '=')
-		;
-	if (l >= 1000)
-		*(p++) = bin2hex[((l / 1000) % 10) & 0xf];
-	if (l >= 100)
-		*(p++) = bin2hex[((l / 100) % 10) & 0xf];
-	if (l >= 10)
-		*(p++) = bin2hex[((l / 10) % 10) & 0xf];
-	*(p++) = bin2hex[(l % 10) & 0xf];
-	*(p++) = 0xd;
-	*(p++) = 0xa;
-	*(p++) = 0;
-	wroom4cmd(buf, "OK", -1);
-
-	wroom4cmd(req, NULL, -1);
-	c20p1305_send(NULL, -1, stored_key, c20p1305nonce, wroom4ub);
-	c20p1305_send(sparam, sl, stored_key, c20p1305nonce, wroom4ub);
-	c20p1305_send((UB*)payload, len, stored_key, c20p1305nonce, wroom4ub);
-	c20p1305_send(NULL, 0, stored_key, c20p1305nonce, wroom4ub);
-	wroom4cmd(req2, NULL, -1);
-	if (!wantreply) {
-		wroom4cmd("", "\nCLOSED", -1);
-		return 0;
-	}
-	{
-		static	UB	recvbuf[RECVBUF_SIZE];
-		static	UB	mac[16];
-		static	const	UB	marker[] = "key0c20=";
-		const	UB	*mp;
-		W	pos;
-		W	c, upper;
-		W	i;
-
-		c20p1305nonce[11] |= 1;
-
-		/* Hunt for "key0c20=" inside the de-framed +IPD stream, then read
-		   hex until a non-hex byte or connection close. The response may
-		   span several TCP segments; ipd_getc() hides the "+IPD,<n>:"
-		   headers that would otherwise cut the hex short. */
-		ipd_reset();
-		mp = marker;
-		for (;;) {
-			if ((c = ipd_getc()) < 0)
-				return 0;
-			if (c == *mp) {
-				if (*(++mp) == 0)
-					break;
-			} else
-				mp = (c == marker[0]) ? marker + 1 : marker;
+	for (tries=0; tries<SEND_TRIES; tries++) {
+		if (tries > 0) {
+			lcdtp_sendlogs("resend.\n");
+			dly_tsk(SEND_RETRY_MS);
 		}
-		pos = 0;
-		upper = -1;
-		while (pos < (W)sizeof(recvbuf)) {
-			if ((c = ipd_getc()) < 0)
-				break;
-			if ((c >= '0')&&(c <= '9'))
-				c = c - '0';
-			else if ((c >= 'A')&&(c <= 'F'))
-				c = c - 'A' + 0xa;
-			else if ((c >= 'a')&&(c <= 'f'))
-				c = c - 'a' + 0xa;
-			else
-				break;
-			if (upper < 0) {
-				upper = c << 4;
-				continue;
-			}
-			c |= upper;
-			upper = -1;
-			recvbuf[pos++] = c;
+		c20p1305nonce[4] = c20p1305nvcounter >> 24;
+		c20p1305nonce[5] = c20p1305nvcounter >> 16;
+		c20p1305nonce[6] = c20p1305nvcounter >> 8;
+		c20p1305nonce[7] = c20p1305nvcounter;
+		c20p1305nonce[8] = c20p1305vcounter >> 24;
+		c20p1305nonce[9] = c20p1305vcounter >> 16;
+		c20p1305nonce[10] = c20p1305vcounter >> 8;
+		c20p1305nonce[11] = c20p1305vcounter;
+		if (!wantreply)
+			c20p1305nonce[11] |= 1;
+
+		if (wroom4cmd(cipstart, "OK", 10000) < 0) {
+			lcdtp_sendlogs("connect failed.\n");
+			wroom4cmd("AT+CIPCLOSE\r\n", "OK", 1000);
+			continue;
 		}
-		/* Drain the rest of the stream (trailing frame bytes and the
-		   CLOSED notification) via ipd_getc, which returns -1 at CLOSED.
-		   A separate blocking wait on the "CLOSED" marker would hang: by
-		   now ipd_getc has already consumed it while framing. */
-		while (c >= 0)
-			c = ipd_getc();
-		if (pos < 12 + 16)
+		dly_tsk(50);
+
+		l = 0;
+		while ((req[l]))
+			l++;
+		l2 = 0;
+		while ((req2[l2]))
+			l2++;
+		l = l + l2 + 24 + (sl + len) * 2 + 32;
+		p = buf;
+		while (*(p++) != '=')
+			;
+		if (l >= 1000)
+			*(p++) = bin2hex[((l / 1000) % 10) & 0xf];
+		if (l >= 100)
+			*(p++) = bin2hex[((l / 100) % 10) & 0xf];
+		if (l >= 10)
+			*(p++) = bin2hex[((l / 10) % 10) & 0xf];
+		*(p++) = bin2hex[(l % 10) & 0xf];
+		*(p++) = 0xd;
+		*(p++) = 0xa;
+		*(p++) = 0;
+		if (wroom4cmd(buf, ">", 5000) < 0) {
+			lcdtp_sendlogs("send failed.\n");
+			wroom4cmd("AT+CIPCLOSE\r\n", "OK", 1000);
+			continue;
+		}
+
+		wroom4cmd(req, NULL, -1);
+		c20p1305_send(NULL, -1, stored_key, c20p1305nonce, wroom4ub);
+		c20p1305_send(sparam, sl, stored_key, c20p1305nonce, wroom4ub);
+		c20p1305_send((UB*)payload, len, stored_key, c20p1305nonce, wroom4ub);
+		c20p1305_send(NULL, 0, stored_key, c20p1305nonce, wroom4ub);
+		wroom4cmd(req2, NULL, -1);
+		if (!wantreply) {
+			wroom4cmd("", "\nCLOSED", -1);
 			return 0;
-		for (i=0; i<12; i++)
-			if (recvbuf[i] != c20p1305nonce[i]) {
-				lcdtp_sendlogs("nonce not match.\n");
-				return -1;
+		}
+		{
+			static	UB	recvbuf[RECVBUF_SIZE];
+			static	UB	mac[16];
+			static	const	UB	marker[] = "key0c20=";
+			const	UB	*mp;
+			W	pos;
+			W	c, upper;
+			W	i;
+
+			c20p1305nonce[11] |= 1;
+
+			/* Hunt for "key0c20=" inside the de-framed +IPD stream, then read
+			   hex until a non-hex byte or connection close. The response may
+			   span several TCP segments; ipd_getc() hides the "+IPD,<n>:"
+			   headers that would otherwise cut the hex short. */
+			ipd_reset();
+			mp = marker;
+			for (;;) {
+				if ((c = ipd_getc()) < 0)
+					break;
+				if (c == *mp) {
+					if (*(++mp) == 0)
+						break;
+				} else
+					mp = (c == marker[0]) ? marker + 1 : marker;
 			}
-		c20p1305_mac(mac, NULL, 0, recvbuf + 12, pos - 12 - 16, stored_key, c20p1305nonce);
-		for (i=0; i<(W)sizeof(mac); i++)
-			if (recvbuf[pos - sizeof(mac) + i] != mac[i]) {
-				lcdtp_sendlogs("mac not match.\n");
-				return -1;
+			pos = 0;
+			upper = -1;
+			while (c >= 0 && pos < (W)sizeof(recvbuf)) {
+				if ((c = ipd_getc()) < 0)
+					break;
+				if ((c >= '0')&&(c <= '9'))
+					c = c - '0';
+				else if ((c >= 'A')&&(c <= 'F'))
+					c = c - 'A' + 0xa;
+				else if ((c >= 'a')&&(c <= 'f'))
+					c = c - 'a' + 0xa;
+				else
+					break;
+				if (upper < 0) {
+					upper = c << 4;
+					continue;
+				}
+				c |= upper;
+				upper = -1;
+				recvbuf[pos++] = c;
 			}
-		c20p1305_xor(recvbuf + 12, pos - 12 - 16, stored_key, c20p1305nonce);
-		l = pos - 12 - 16;
-		for (i=0; i<l && i<rbufmax; i++)
-			rbuf[i] = recvbuf[12 + i];
-		return (l < rbufmax) ? l : rbufmax;
+			/* Drain the rest of the stream (trailing frame bytes and the
+			   CLOSED notification) via ipd_getc, which returns -1 at CLOSED.
+			   A separate blocking wait on the "CLOSED" marker would hang: by
+			   now ipd_getc has already consumed it while framing. */
+			while (c >= 0)
+				c = ipd_getc();
+			if (pos < 12 + 16)
+				continue;	/* no reply from our server */
+			for (i=0; i<12; i++)
+				if (recvbuf[i] != c20p1305nonce[i]) {
+					lcdtp_sendlogs("nonce not match.\n");
+					break;
+				}
+			if (i < 12)
+				continue;
+			c20p1305_mac(mac, NULL, 0, recvbuf + 12, pos - 12 - 16, stored_key, c20p1305nonce);
+			for (i=0; i<(W)sizeof(mac); i++)
+				if (recvbuf[pos - sizeof(mac) + i] != mac[i]) {
+					lcdtp_sendlogs("mac not match.\n");
+					break;
+				}
+			if (i < (W)sizeof(mac))
+				continue;
+			c20p1305_xor(recvbuf + 12, pos - 12 - 16, stored_key, c20p1305nonce);
+			l = pos - 12 - 16;
+			for (i=0; i<l && i<rbufmax; i++)
+				rbuf[i] = recvbuf[12 + i];
+			return (l < rbufmax) ? l : rbufmax;
+		}
 	}
+	lcdtp_sendlogs("gave up.\n");
+	return (wantreply) ? -1 : 0;
 }
 
 
