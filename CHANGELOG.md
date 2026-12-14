@@ -5,6 +5,11 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/)
 and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased]
+### Added
+- sample-32mx-wroom02: a failed request (no connection, no prompt, no reply
+  with the right nonce and MAC) is resent up to SEND_TRIES times with the
+  same nonce and payload; the server answers it with its stored reply.
+
 ### Fixed
 - sample-32mx-wroom02: the nonce counter in flash was read as 0 on every boot
   (the compiler folded the read of the "const ... = {0}" page), so after a
