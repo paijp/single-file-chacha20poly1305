@@ -5,6 +5,14 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/)
 and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased]
+### Fixed
+- sample-32mx-wroom02: the nonce counter in flash was read as 0 on every boot
+  (the compiler folded the read of the "const ... = {0}" page), so after a
+  reboot every request was rejected as a replay. All flash-page reads now
+  go through flashread().
+- sample-32mx-wroom02: wroomc20p1305.c, -barcodeuart.c: a response without
+  "key0c20=" no longer makes the receive loop wait forever.
+
 ### Changed
 - c20p1305.php: Disable debug log from cmp_array().
 - c20p1305.php: Disable th self test when included.
